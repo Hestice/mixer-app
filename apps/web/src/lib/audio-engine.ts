@@ -4,6 +4,7 @@ import { createSongOutput } from './audio-output';
 import { clipBounds, playbackWindow } from './clip-edits';
 import { ScratchPlayback } from './scratch-playback';
 import { demoLayers, extractPeaks, layerAudioId, type Layer } from './session';
+import { audioDeadline, DemoAudioFiles, demoAudioIds } from './demo-audio';
 
 /** The tour loops; the recording workspace plays each part once on a shared clock. */
 export class AudioEngine {
@@ -12,6 +13,8 @@ export class AudioEngine {
   private buffers = new Map<string, AudioBuffer>();
   private sources = new Map<string, { source: AudioBufferSourceNode; gain: GainNode }>();
   private loading = new Map<string, Promise<void>>();
+  private demoFiles = new DemoAudioFiles();
+  private disposed = false;
   private scrub: ScratchPlayback | null = null;
   private startedAt = 0;
   private pausedAt = 0;
@@ -20,27 +23,35 @@ export class AudioEngine {
   playing = false;
 
   async ready() {
-    if (!this.context) {
+    if (this.disposed) throw new Error('Playback was canceled. Try again.');
+    if (!this.context || this.context.state === 'closed') {
       this.context = new AudioContext({ latencyHint: 'interactive' });
       this.master = createSongOutput(this.context, .65);
     }
-    if (this.context.state === 'suspended') await this.context.resume();
+    // Safari can also interrupt an existing context after sleep or an output change.
+    // Invoke resume synchronously from the user gesture, before awaiting downloads.
+    if (this.context.state !== 'running') await audioDeadline(this.context.resume(), 'Audio could not start. Press Play to try again.', 5000);
     return this.context;
+  }
+
+  async preloadDemo(layers = demoLayers) {
+    if (this.disposed) return;
+    await Promise.all(demoAudioIds(layers).map(id => this.buffers.has(id) ? undefined : this.demoFiles.load(id)));
   }
 
   async loadDemo(layers = demoLayers) {
     const context = await this.ready();
-    const guitar = layers.find(layer => layer.id === 'guitar' && !layer.recorded);
-    const ids = [...(guitar ? [layerAudioId(guitar)] : []), 'keys', 'rhythm', 'harmony'];
-    await Promise.all(ids.map(id => {
+    await Promise.all(demoAudioIds(layers).map(id => {
       let loading = this.loading.get(id);
       if (!loading) {
-        loading = fetch(`/audio/${id}.wav`).then(async response => {
-          if (!response.ok) throw new Error('The demo could not load. Please try again.');
-          const buffer = await context.decodeAudioData(await response.arrayBuffer());
+        loading = this.demoFiles.load(id).then(async bytes => {
+          // Decoding can detach its input; keep cached bytes intact for retries.
+          const buffer = await audioDeadline(context.decodeAudioData(bytes.slice(0)), 'The demo audio could not be prepared. Press Play to try again.', 10000);
+          if (this.disposed) return;
           this.buffers.set(id, buffer);
         }).catch(error => {
           this.loading.delete(id);
+          this.demoFiles.forget(id);
           throw error;
         });
         this.loading.set(id, loading);
@@ -226,5 +237,11 @@ export class AudioEngine {
     }
     this.sources.clear();
   }
-  dispose() { this.reset(); void this.context?.close(); }
+  dispose() {
+    this.disposed = true;
+    this.reset();
+    this.demoFiles.dispose();
+    this.loading.clear(); this.buffers.clear();
+    void this.context?.close();
+  }
 }

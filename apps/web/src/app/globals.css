@@ -74,6 +74,10 @@ input[type=range] { accent-color: #687b59; }
 .label-title { font-size: clamp(13px, 7.6cqw, 20px); font-weight: 500; letter-spacing: -.4px; line-height: 1.1; }
 .disc-action { font-size: clamp(11px, 5.5cqw, 14px); line-height: 1.15; }
 .disc-symbol { display: grid; place-items: center; }
+.demo-audio-spinner { animation: demo-audio-spin 1s linear infinite; }
+.demo-audio-error { font-size: 13px; color: #795a35; line-height: 1.5; margin: 12px 0 0; }
+@keyframes demo-audio-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .demo-audio-spinner { animation: none; } }
 .platter:not(:disabled):hover .record-label { outline: 2px solid #ffffff9e; outline-offset: 3px; }
 .deck-empty .grooves { opacity: .4; }.deck-empty .record-label { background: #ccd4c5; color: #6a7560; }
 .tonearm { position: absolute; width: 24%; height: 84%; right: -1%; top: -1%; transform-origin: 80% 10%; transform: rotate(-9deg); transition: transform .35s ease; pointer-events: none; }

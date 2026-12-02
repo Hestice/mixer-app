@@ -30,9 +30,10 @@ class FakeSource extends FakeNode {
 }
 class FakeContext {
   static current: FakeContext;
+  static instances = 0;
   currentTime = 0; state = 'running'; sampleRate = 1000; destination = new FakeNode();
   sources: FakeSource[] = []; gains: FakeGain[] = [];
-  constructor() { FakeContext.current = this; }
+  constructor() { FakeContext.current = this; FakeContext.instances++; }
   createGain() { const gain = new FakeGain(); this.gains.push(gain); return gain; }
   createDynamicsCompressor() { return Object.assign(new FakeNode(), { threshold: new FakeParam(), ratio: new FakeParam() }); }
   createBufferSource() { const source = new FakeSource(); this.sources.push(source); return source; }
@@ -43,8 +44,90 @@ class FakeContext {
 const originalFetch = globalThis.fetch;
 const originalContext = globalThis.AudioContext;
 beforeEach(() => {
+  FakeContext.instances = 0;
   globalThis.AudioContext = FakeContext as unknown as typeof AudioContext;
   globalThis.fetch = async () => new Response(new Uint8Array([0]));
+});
+
+test('mount-time preloading starts all four downloads without opening audio output', async () => {
+  const fetched: string[] = [];
+  const releases: (() => void)[] = [];
+  globalThis.fetch = async url => {
+    fetched.push(String(url));
+    await new Promise<void>(resolve => releases.push(resolve));
+    return new Response(new Uint8Array([0]));
+  };
+  const engine = new AudioEngine();
+  const preloading = engine.preloadDemo();
+  assert.deepEqual(fetched, ['/audio/guitar-live.wav', '/audio/keys.wav', '/audio/rhythm.wav', '/audio/harmony.wav']);
+  assert.equal(FakeContext.instances, 0, 'Safari must not need an audio unlock to start downloading');
+  const playbackLoad = engine.loadDemo();
+  assert.equal(FakeContext.instances, 1);
+  releases.forEach(resolve => resolve());
+  await Promise.all([preloading, playbackLoad]);
+  await engine.loadDemo();
+  assert.equal(fetched.length, 4, 'a click during preloading and a later play reuse the same requests');
+  assert.equal(FakeContext.current.sources.length, 0, 'preparation never starts sound');
+  engine.dispose();
+});
+
+test('a failed background asset retries while retaining the other demo files', async () => {
+  const fetched: string[] = [];
+  let fail = true;
+  globalThis.fetch = async url => {
+    fetched.push(String(url));
+    return new Response(new Uint8Array([0]), { status: fail && String(url).includes('guitar-live') ? 503 : 200 });
+  };
+  const engine = new AudioEngine();
+  await assert.rejects(engine.preloadDemo(), /could not load/);
+  fail = false;
+  await engine.loadDemo();
+  assert.equal(fetched.filter(url => url.includes('guitar-live')).length, 2);
+  assert.equal(fetched.filter(url => url.includes('keys')).length, 1);
+  await engine.play(demoLayers);
+  assert.equal(engine.playing, true);
+  engine.dispose();
+});
+
+test('an interrupted Safari audio context resumes rather than pretending to play', async () => {
+  const engine = new AudioEngine();
+  await engine.ready();
+  const context = FakeContext.current;
+  context.state = 'interrupted';
+  let resumed = false;
+  context.resume = async () => { resumed = true; context.state = 'running'; };
+  await engine.ready();
+  assert.equal(resumed, true);
+  assert.equal(FakeContext.instances, 1);
+  engine.dispose();
+});
+
+test('disposing the landing page aborts its unfinished background downloads', async () => {
+  let aborted = 0;
+  globalThis.fetch = async (_url, options) => new Promise((_resolve, reject) => {
+    options?.signal?.addEventListener('abort', () => { aborted++; reject(new DOMException('Canceled', 'AbortError')); });
+  });
+  const engine = new AudioEngine();
+  const loading = engine.preloadDemo();
+  engine.dispose();
+  await assert.rejects(loading, /Canceled/);
+  assert.equal(aborted, 4);
+  assert.equal(FakeContext.instances, 0);
+});
+
+test('decode failure evicts only the affected asset so a retry can recover', async () => {
+  const fetched: string[] = [];
+  globalThis.fetch = async url => { fetched.push(String(url)); return new Response(new Uint8Array([0])); };
+  const engine = new AudioEngine();
+  await engine.ready();
+  const context = FakeContext.current;
+  let fail = true;
+  context.decodeAudioData = async () => { if (fail) throw new Error('Decode failed'); return new FakeBuffer(); };
+  await assert.rejects(engine.loadDemo(), /Decode failed/);
+  fail = false;
+  await engine.loadDemo();
+  assert.equal(fetched.length, 8);
+  engine.dispose();
 });
 
 test('free recordings retain their full lengths and never repeat or truncate shorter parts', async () => {

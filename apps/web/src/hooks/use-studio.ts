@@ -53,6 +53,9 @@ export function useStudio(startInWorkspace = false) {
   const playbackRequest = useRef(0);
   const startingPlayback = useRef(false);
   const [busy, setBusy] = useState(false);
+  const [demoAudioState, setDemoAudioState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [demoAudioError, setDemoAudioError] = useState('');
+  const [preparingAudio, setPreparingAudio] = useState(false);
   const [split, setSplit] = useState<{ fileName: string; progress: number | null; startedAt: number; saving?: boolean } | null>(null);
   const [splitError, setSplitError] = useState('');
   const splitRun = useRef<AbortController | null>(null);
@@ -228,7 +231,19 @@ export function useStudio(startInWorkspace = false) {
     const run = runRef.current;
     const engine = getEngine();
     const prepared = only ? [only] : [...(candidate && includeCandidate ? backingLayers : layers), ...(candidate && includeCandidate ? [candidate] : [])];
-    if (!workspace || withDemo && !only?.recorded) await engine.loadDemo(prepared);
+    if (!workspace || withDemo && !only?.recorded) {
+      if (!workspace) { setPreparingAudio(true); setDemoAudioError(''); }
+      try {
+        await engine.loadDemo(prepared);
+        if (!workspace && !disposed.current) setDemoAudioState('ready');
+      } catch (reason) {
+        if (!workspace && !disposed.current) {
+          setDemoAudioState('error');
+          setDemoAudioError(reason instanceof Error ? reason.message : 'The demo audio could not load. Try again.');
+        }
+        throw reason;
+      } finally { if (!disposed.current) setPreparingAudio(false); }
+    }
     for (const layer of prepared) {
       if (layer.recorded && decodedRecordings.current.get(layer.id) !== (layer.takeId ?? layer.id)) {
         try { await engine.addRecording(layer.id, layer.blob, layer.name); }
@@ -275,6 +290,24 @@ export function useStudio(startInWorkspace = false) {
     updateBeat.current?.();
     setPlaying(engineRef.current?.playing ?? false);
   }, []);
+
+  useEffect(() => {
+    if (workspace) return;
+    let canceled = false;
+    setDemoAudioState('loading'); setDemoAudioError('');
+    // Start all static audio requests immediately; Safari output stays locked
+    // until a user explicitly plays. Click-time loading shares these requests.
+    void getEngine().preloadDemo().then(() => {
+      // A completed download must not hide a click-time audio unlock/decode error.
+      if (!canceled) setDemoAudioState(current => current === 'error' ? current : 'ready');
+    }).catch(reason => {
+      if (!canceled) {
+        setDemoAudioState('error');
+        setDemoAudioError(reason instanceof Error ? reason.message : 'The demo audio could not load. Try again.');
+      }
+    });
+    return () => { canceled = true; };
+  }, [workspace]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     disposed.current = false;
@@ -438,7 +471,7 @@ export function useStudio(startInWorkspace = false) {
     if (playing) return;
     setBusy(true); setError('');
     try {
-      await getEngine().loadDemo();
+      await prepareAudio();
       await getEngine().play(mixRef.current);
       getEngine().volume(volume); setPlaying(true);
     } catch (reason) { report(reason); }
@@ -1040,6 +1073,7 @@ export function useStudio(startInWorkspace = false) {
     songId, cloudStatus: cloud.status(songId, localRevision), cloudError: cloud.errors[songId], retryCloud: cloud.retry,
     title, setTitle, artwork, setArtwork, localReady: localReady && !accountBlocked, loadError: accountBlocked ? 'Sign in to the account that owns this song to reopen it. Your local recordings are still on this device.' : loadError, saveState, saveError, audioError, retrySave: () => persistSong(), openMySongs,
     layers, archivedLayers, candidate, retakeLayerId, playing, busy, error, workspace, withDemo, recordingState, countdown,
+    demoAudioState, demoAudioError, preparingAudio,
     split, splitError, splitResult, importSong, clearSplitResult: () => setSplitResult(null),
     cancelSplit: () => { if (!savingSplit.current) splitRun.current?.abort(); },
     elapsed, position, recordFrom, advanceClock, duration: engineRef.current?.duration ?? 80 / 7, inputLevel, volume, soloId,
